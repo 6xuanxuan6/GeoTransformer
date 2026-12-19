@@ -1,0 +1,20 @@
+.idea
+.vscode
+build
+output
+*.egg-info
+*.so
+**/__pycache__
+weights/*
+pretrained
+data/Kitti/downsampled
+data/ModelNet/*.pkl
+
+# Local datasets and model checkpoints
+/data/3DMatch/data
+/data/Kitti/sequences
+/data/ModelNet/modelnet_ply_hdf5_2048
+*.pth
+*.pth.tar
+*.pt
+*.ckpt
