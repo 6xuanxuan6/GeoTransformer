@@ -93,6 +93,25 @@ CUDA_VISIBLE_DEVICES=0 python eval.py --benchmark=3DMatch --method=lgr
 
 Replace `3DMatch` with `3DLoMatch` to evaluate on 3DLoMatch.
 
+### GeoTransformer Lite (3DMatch)
+
+The 3DMatch experiment supports shared geometric self-attention. In its `config.py`,
+set `_C.geotransformer.use_lite = True` to use Lite, or `False` to use the original
+architecture. The default configuration enables Lite.
+
+The included `weights/geotransformer-3dmatch-lite-epoch31.pth.tar` was initialized
+from the official 3DMatch checkpoint at epoch 30 and fine-tuned for one epoch.
+With Lite enabled, run the following from the 3DMatch experiment directory to
+evaluate it on 3DMatch with up to 250 correspondences and 50,000 RANSAC iterations.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python test.py --snapshot=../../weights/geotransformer-3dmatch-lite-epoch31.pth.tar --benchmark=3DMatch
+CUDA_VISIBLE_DEVICES=0 python eval.py --benchmark=3DMatch --method=ransac --num_corr=250
+```
+
+Use `_C.geotransformer.use_lite = False` to evaluate the original architecture
+with `weights/geotransformer-3dmatch.pth.tar`.
+
 ## Kitti odometry
 
 ### Data preparation

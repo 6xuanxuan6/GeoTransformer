@@ -42,6 +42,9 @@ class GeoTransformer(nn.Module):
             cfg.geotransformer.sigma_a,
             cfg.geotransformer.angle_k,
             reduction_a=cfg.geotransformer.reduction_a,
+            activation_checkpointing=cfg.geotransformer.get('activation_checkpointing', False),
+            use_lite=cfg.geotransformer.get('use_lite', False),
+            lite_chunk_size=cfg.geotransformer.get('lite_chunk_size', 128),
         )
 
         self.coarse_target = SuperPointTargetGenerator(

@@ -12,11 +12,17 @@ _C = edict()
 # common
 _C.seed = 7351
 
+# model variant: True uses the TPAMI shared geometric self-attention.
+_C.geotransformer = edict()
+_C.geotransformer.use_lite = True
+_C.geotransformer.lite_chunk_size = 128
+
 # dirs
 _C.working_dir = osp.dirname(osp.realpath(__file__))
 _C.root_dir = osp.dirname(osp.dirname(_C.working_dir))
 _C.exp_name = osp.basename(_C.working_dir)
-_C.output_dir = osp.join(_C.root_dir, 'output', _C.exp_name + '_finetune5_ddp2')
+output_suffix = '_lite_finetune_ddp2' if _C.geotransformer.use_lite else '_finetune5_ddp2'
+_C.output_dir = osp.join(_C.root_dir, 'output', _C.exp_name + output_suffix)
 _C.snapshot_dir = osp.join(_C.output_dir, 'snapshots')
 _C.log_dir = osp.join(_C.output_dir, 'logs')
 _C.event_dir = osp.join(_C.output_dir, 'events')
@@ -104,7 +110,6 @@ _C.coarse_matching.num_correspondences = 256
 _C.coarse_matching.dual_normalization = True
 
 # model - GeoTransformer
-_C.geotransformer = edict()
 _C.geotransformer.input_dim = 1024
 _C.geotransformer.hidden_dim = 256
 _C.geotransformer.output_dim = 256

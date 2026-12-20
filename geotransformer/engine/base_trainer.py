@@ -144,9 +144,12 @@ class BaseTrainer(abc.ABC):
         torch.save(state_dict, snapshot_filename)
         self.logger.info('Snapshot saved to "{}"'.format(snapshot_filename))
 
+    def prepare_snapshot(self, state_dict):
+        return state_dict
+
     def load_snapshot(self, snapshot, fix_prefix=True):
         self.logger.info('Loading from "{}".'.format(snapshot))
-        state_dict = torch.load(snapshot, map_location=torch.device('cpu'))
+        state_dict = self.prepare_snapshot(torch.load(snapshot, map_location=torch.device('cpu')))
 
         # Load model
         model_dict = state_dict['model']

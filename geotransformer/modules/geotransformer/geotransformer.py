@@ -1,13 +1,18 @@
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from geotransformer.modules.ops import pairwise_distance
 from geotransformer.modules.transformer import SinusoidalPositionalEmbedding, RPEConditionalTransformer
 
 
 class GeometricStructureEmbedding(nn.Module):
-    def __init__(self, hidden_dim, sigma_d, sigma_a, angle_k, reduction_a='max'):
+    def __init__(
+        self, hidden_dim, sigma_d, sigma_a, angle_k, reduction_a='max',
+        use_lite=False, activation_checkpointing=False, lite_chunk_size=128,
+    ):
         super(GeometricStructureEmbedding, self).__init__()
         self.sigma_d = sigma_d
         self.sigma_a = sigma_a
@@ -17,6 +22,11 @@ class GeometricStructureEmbedding(nn.Module):
         self.embedding = SinusoidalPositionalEmbedding(hidden_dim)
         self.proj_d = nn.Linear(hidden_dim, hidden_dim)
         self.proj_a = nn.Linear(hidden_dim, hidden_dim)
+        self.proj_r = nn.Linear(hidden_dim, hidden_dim) if use_lite else None
+        self.activation_checkpointing = activation_checkpointing
+        self.lite_chunk_size = lite_chunk_size
+        if use_lite and self.lite_chunk_size < 1:
+            raise ValueError('Lite geometry chunk size must be positive.')
 
         self.reduction_a = reduction_a
         if self.reduction_a not in ['max', 'mean']:
@@ -54,9 +64,7 @@ class GeometricStructureEmbedding(nn.Module):
 
         return d_indices, a_indices
 
-    def forward(self, points):
-        d_indices, a_indices = self.get_embedding_indices(points)
-
+    def project_embeddings(self, d_indices, a_indices):
         d_embeddings = self.embedding(d_indices)
         d_embeddings = self.proj_d(d_embeddings)
 
@@ -68,8 +76,29 @@ class GeometricStructureEmbedding(nn.Module):
             a_embeddings = a_embeddings.mean(dim=3)
 
         embeddings = d_embeddings + a_embeddings
+        if self.proj_r is not None:
+            # TPAMI GeoTransformer, Eq. (9): project the geometry once for all self-attention layers.
+            embeddings = self.proj_r(F.leaky_relu(embeddings, negative_slope=0.01, inplace=True))
 
         return embeddings
+
+    def forward(self, points):
+        d_indices, a_indices = self.get_embedding_indices(points)
+        if self.proj_r is None:
+            return self.project_embeddings(d_indices, a_indices)
+
+        # Bound the angular embedding and max-pooling temporaries for large point clouds.
+        recompute = self.activation_checkpointing and self.training and torch.is_grad_enabled()
+        chunks = []
+        for d_chunk, a_chunk in zip(
+            d_indices.split(self.lite_chunk_size, dim=1), a_indices.split(self.lite_chunk_size, dim=1)
+        ):
+            if recompute:
+                embedding = checkpoint(self.project_embeddings, d_chunk, a_chunk, use_reentrant=False)
+            else:
+                embedding = self.project_embeddings(d_chunk, a_chunk)
+            chunks.append(embedding)
+        return torch.cat(chunks, dim=1) if len(chunks) > 1 else chunks[0]
 
 
 class GeometricTransformer(nn.Module):
@@ -86,6 +115,9 @@ class GeometricTransformer(nn.Module):
         dropout=None,
         activation_fn='ReLU',
         reduction_a='max',
+        activation_checkpointing=False,
+        use_lite=False,
+        lite_chunk_size=128,
     ):
         r"""Geometric Transformer (GeoTransformer).
 
@@ -100,16 +132,64 @@ class GeometricTransformer(nn.Module):
             angle_k: number of nearest neighbors for angular embedding
             activation_fn: activation function
             reduction_a: reduction mode of angular embedding ['max', 'mean']
+            activation_checkpointing: recompute intermediate activations during training
+            use_lite: share geometric projection across self-attention layers
+            lite_chunk_size: number of anchor points processed per geometry chunk
         """
         super(GeometricTransformer, self).__init__()
+        self.activation_checkpointing = activation_checkpointing
+        self.use_lite = use_lite
 
-        self.embedding = GeometricStructureEmbedding(hidden_dim, sigma_d, sigma_a, angle_k, reduction_a=reduction_a)
+        self.embedding = GeometricStructureEmbedding(
+            hidden_dim, sigma_d, sigma_a, angle_k, reduction_a=reduction_a, use_lite=use_lite,
+            activation_checkpointing=activation_checkpointing, lite_chunk_size=lite_chunk_size,
+        )
 
         self.in_proj = nn.Linear(input_dim, hidden_dim)
         self.transformer = RPEConditionalTransformer(
-            blocks, hidden_dim, num_heads, dropout=dropout, activation_fn=activation_fn
+            blocks, hidden_dim, num_heads, dropout=dropout, activation_fn=activation_fn,
+            activation_checkpointing=activation_checkpointing,
+            use_lite=use_lite,
         )
         self.out_proj = nn.Linear(hidden_dim, output_dim)
+
+    def initialize_shared_projection(self, state_dict, prefix=''):
+        """Adapt a standard GeoTransformer checkpoint to the shared projection."""
+        if not self.use_lite:
+            return False
+        shared_prefix = prefix + 'embedding.proj_r.'
+        if shared_prefix + 'weight' in state_dict or shared_prefix + 'bias' in state_dict:
+            return False
+
+        layer_prefixes = [
+            prefix + f'transformer.layers.{index}.attention.attention.proj_p.'
+            for index, block in enumerate(self.transformer.blocks)
+            if block == 'self'
+        ]
+        source_keys = [layer + parameter for layer in layer_prefixes for parameter in ('weight', 'bias')]
+        if not any(key in state_dict for key in source_keys):
+            return False
+        if not all(key in state_dict for key in source_keys):
+            raise ValueError('Incomplete standard geometric projection weights for Lite initialization.')
+
+        shared_values = {
+            shared_prefix + parameter: torch.stack(
+                [state_dict[layer + parameter] for layer in layer_prefixes]
+            ).mean(dim=0)
+            for parameter in ('weight', 'bias')
+        }
+        for key in source_keys:
+            del state_dict[key]
+        state_dict.update(shared_values)
+        return True
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        self.initialize_shared_projection(state_dict, prefix=prefix)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
 
     def forward(
         self,
@@ -134,8 +214,12 @@ class GeometricTransformer(nn.Module):
             ref_feats: torch.Tensor (B, N, C)
             src_feats: torch.Tensor (B, M, C)
         """
-        ref_embeddings = self.embedding(ref_points)
-        src_embeddings = self.embedding(src_points)
+        if self.activation_checkpointing and not self.use_lite and self.training and torch.is_grad_enabled():
+            ref_embeddings = checkpoint(self.embedding, ref_points, use_reentrant=False)
+            src_embeddings = checkpoint(self.embedding, src_points, use_reentrant=False)
+        else:
+            ref_embeddings = self.embedding(ref_points)
+            src_embeddings = self.embedding(src_points)
 
         ref_feats = self.in_proj(ref_feats)
         src_feats = self.in_proj(src_feats)
